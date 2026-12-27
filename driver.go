@@ -351,6 +351,70 @@ func churn(sides []*side, seconds int) {
 	}
 }
 
+// big holds more than 2000 live objects, so that an inventory takes several messages, and deletes every tenth one.
+func big(sides []*side, total, wait int) {
+	name := func(i int) string { return fmt.Sprintf("big-%05d", i) }
+	each(total, func(i int) { create(name(i)) })
+	for _, s := range sides {
+		if t, ok := until(180, func() bool { return s.count("big-") == total }); !ok {
+			say("INVALID big %s: %d of %d shown after %.0f s", s.name, s.count("big-"), total, t)
+		}
+		s.detach()
+		s.stop()
+	}
+	each(total/10, func(i int) { remove(name(i * 10)) })
+	for _, s := range sides {
+		s.mu.Lock()
+		inv, chunks := s.inventories, s.chunks
+		s.mu.Unlock()
+		before := s.count("big-")
+		s.run()
+		s.attach(false)
+		t, ok := until(wait, func() bool { return s.count("big-") <= total-total/10 })
+		time.Sleep(5 * time.Second)
+		stale, absent := s.compare()
+		s.mu.Lock()
+		say("RESULT big            %-6s shown before=%d, live=%d | gone after %.1f s (%v) | whole cluster: stale=%d missing=%d | inventories=%d messages=%d | wrongly removed=%d",
+			s.name, before, total-total/10, t, ok, stale, absent, s.inventories-inv, s.chunks-chunks, len(s.wrong))
+		s.mu.Unlock()
+	}
+}
+
+// brokerDown stops only the NATS server. MeshSync and the stand-in keep running and reconnect by themselves.
+func brokerDown(sides []*side, wait int) {
+	docker := func(a ...string) { must(exec.Command("docker", a...).Run()) }
+	each(20, func(i int) { create(fmt.Sprintf("broker-del-%d", i)) })
+	for _, s := range sides {
+		if _, ok := until(60, func() bool { return s.count("broker-") == 20 }); !ok {
+			say("INVALID broker %s: %d of 20 shown", s.name, s.count("broker-"))
+		}
+		docker("stop", "nats-"+s.name)
+	}
+	each(20, func(i int) { remove(fmt.Sprintf("broker-del-%d", i)) })
+	create("broker-new")
+	time.Sleep(5 * time.Second)
+	for _, s := range sides {
+		docker("start", "nats-"+s.name)
+	}
+	for _, s := range sides {
+		t, ok := until(30, func() bool { return s.nc.IsConnected() })
+		say("broker %s: the stand-in is connected again after %.1f s (%v)", s.name, t, ok)
+	}
+	time.Sleep(5 * time.Second)
+	create("broker-later")
+	for _, s := range sides {
+		tl, okl := until(wait, func() bool { return s.count("broker-later") == 1 })
+		_, _ = until(wait, func() bool { return s.count("broker-del-") == 0 && s.count("broker-new") == 1 })
+		say("RESULT broker         %-6s object made after the outage shown after %.1f s (%v) | without a snapshot request: deleted still shown=%d of 20, made during the outage shown=%d of 1",
+			s.name, tl, okl, s.count("broker-del-"), s.count("broker-new"))
+		s.ask()
+		time.Sleep(8 * time.Second)
+		stale, absent := s.compare()
+		say("RESULT broker         %-6s after a snapshot request: deleted still shown=%d of 20, made during the outage shown=%d of 1 | whole cluster: stale=%d missing=%d | wrongly removed=%d",
+			s.name, s.count("broker-del-"), s.count("broker-new"), stale, absent, len(s.wrong))
+	}
+}
+
 func main() {
 	wait, err := strconv.Atoi(os.Args[1])
 	must(err)
@@ -370,12 +434,12 @@ func main() {
 		sides = append(sides, s)
 	}
 	outage(sides, "control", false, false, 20, wait)
-	outage(sides, "meshsync-down", true, false, 20, wait)
-	outage(sides, "meshery-down", false, true, 20, wait)
-	outage(sides, "both-down", true, true, 20, wait)
-	if os.Getenv("LONG") != "" {
-		outage(sides, "many", true, true, 4500, wait) // above 2000 objects an inventory takes several messages
-		churn(sides, 60)
+	switch os.Getenv("CASE") {
+	case "big":
+		big(sides, 5000, wait)
+		churn(sides, 60) // now with 4500 other objects, so every inventory of ConfigMaps takes several messages
+	case "broker":
+		brokerDown(sides, wait)
 	}
 	for _, s := range sides {
 		s.stop()

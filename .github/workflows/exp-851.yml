@@ -6,11 +6,11 @@ permissions:
   contents: read
 jobs:
   cluster:
-    name: ${{ matrix.list }}
+    name: ${{ matrix.case }}
     strategy:
       fail-fast: false
       matrix:
-        list: [short-list, built-in-list]
+        case: [big, broker]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -30,22 +30,21 @@ jobs:
         run: |
           kind create cluster --name x851
           kind get kubeconfig --name x851 > kubeconfig
-          for b in master pr; do docker run -d --name nats-$b nats:2.12-alpine -m 8222; done
+          docker network create --subnet 172.30.0.0/24 brokers
+          docker run -d --name nats-master --network brokers --ip 172.30.0.11 nats:2.12-alpine -m 8222
+          docker run -d --name nats-pr --network brokers --ip 172.30.0.12 nats:2.12-alpine -m 8222
           export KUBECONFIG=$PWD/kubeconfig
           kubectl version; kubectl apply -f meshsync-crd.yaml; kubectl create ns meshery
           kubectl wait --for=condition=Established crd/meshsyncs.meshery.io
-          if [ ${{ matrix.list }} = short-list ]; then
-            E='\"Events\":[\"ADDED\",\"MODIFIED\",\"DELETED\"]'
-            SPEC="{\"watch-list\":{\"data\":{\"whitelist\":\"[{\\\"Resource\\\":\\\"configmaps.v1.\\\",$E},{\\\"Resource\\\":\\\"secrets.v1.\\\",$E}]\"}}}"
-          else SPEC='{}'; fi
+          E='\"Events\":[\"ADDED\",\"MODIFIED\",\"DELETED\"]'
+          SPEC="{\"watch-list\":{\"data\":{\"whitelist\":\"[{\\\"Resource\\\":\\\"configmaps.v1.\\\",$E},{\\\"Resource\\\":\\\"secrets.v1.\\\",$E}]\"}}}"
           echo '{"apiVersion":"meshery.io/v1alpha2","kind":"MeshSync","metadata":{"name":"meshery-meshsync","namespace":"meshery"},"spec":'"$SPEC"'}' | tee /dev/stderr | kubectl apply -f -
       - name: Test
         run: |
           export KUBECONFIG=$PWD/kubeconfig
-          ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' nats-$1; }
-          if [ ${{ matrix.list }} = short-list ]; then
-            LONG=1 ./driver 45 master $(ip master) $PWD/meshsync-master pr $(ip pr) $PWD/meshsync-pr
-          else ./driver 170 pr $(ip pr) $PWD/meshsync-pr; fi
+          if [ ${{ matrix.case }} = big ]; then CASE=big ./driver 60 pr 172.30.0.12 $PWD/meshsync-pr
+          else CASE=broker ./driver 45 master 172.30.0.11 $PWD/meshsync-master pr 172.30.0.12 $PWD/meshsync-pr; fi
       - name: Logs of MeshSync
         if: always()
-        run: for f in log-*; do echo "== $f"; grep -ciE "inventor" $f; grep -iE "inventor|panic|level=error" $f | cut -c1-300 | sort | uniq -c | sort -rn | head -30; tail -15 $f | cut -c1-300; done
+        run: |
+          for f in log-*; do echo "== $f"; grep -iE "inventor|panic|level=error|reconnect" $f | cut -c1-300 | tail -20; tail -8 $f | cut -c1-300; done || true
