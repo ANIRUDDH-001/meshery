@@ -1,21 +1,7 @@
 name: Meshery Server Integration Tests
 on:
   push:
-    branches:
-      - master
-    paths:
-      - "server/**"
-      - "Makefile"
-      - ".github/workflows/server-integration-tests.yml"
-      - "install/kubernetes/helm/meshery-operator/**"
-  pull_request:
-    branches:
-      - master
-    paths:
-      - "server/**"
-      - "Makefile"
-      - ".github/workflows/server-integration-tests.yml"
-      - "install/kubernetes/helm/meshery-operator/**"
+    branches: ["exp-**"]
 
 permissions:
   contents: read
@@ -23,6 +9,11 @@ permissions:
 jobs:
   server-integration-test-with-meshsync:
     name: Integration test with meshsync
+    strategy:
+      fail-fast: false
+      matrix:
+        # none: the server as it is. The others break the deploy on purpose.
+        broken: [none, nothing-arrives, value-lost, undeploy-does-nothing]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -47,6 +38,10 @@ jobs:
         run: df -h
 
         # TODO  think about if we could reuse image build from ui-and-server build workflow?
+      - name: Break the deploy on purpose
+        if: matrix.broken != 'none'
+        run: python3 .github/exp-break.py ${{ matrix.broken }} && git diff
+
       - name: Build meshery image
         run: make docker-build
 
@@ -79,11 +74,31 @@ jobs:
       - name: Deploy a design and check the cluster
         run: make server-integration-tests-deploy-design
 
+      - name: Repeat the check 10 times
+        if: matrix.broken == 'none'
+        run: |
+          kubectl version
+          for i in $(seq 1 10); do
+            start=$(date +%s); r=ok
+            make server-integration-tests-deploy-design > /tmp/out 2>&1 || r=FAILED
+            echo "RUN $i $r $(($(date +%s) - start))s"
+            [ $r = ok ] || cat /tmp/out
+          done
+
+      - name: What is left in the cluster
+        if: always()
+        run: |
+          for i in $(seq 1 30); do
+            kubectl get namespace design-deploy-test > /dev/null 2>&1 || { echo "LEFT: nothing after ${i} tries"; exit 0; }
+            sleep 2
+          done
+          echo "LEFT: the namespace is still there"; kubectl get all,configmap -n design-deploy-test
+
       - name: Upload sqlite file
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: meshery-integration-test-meshsync-mesherydb-file
+          name: meshery-integration-test-meshsync-mesherydb-file-${{ matrix.broken }}
           path: meshery-integration-test-meshsync-mesherydb.sql
           if-no-files-found: warn
 
