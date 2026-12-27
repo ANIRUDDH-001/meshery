@@ -1,21 +1,7 @@
 name: Meshery Server Integration Tests
 on:
   push:
-    branches:
-      - master
-    paths:
-      - "server/**"
-      - "Makefile"
-      - ".github/workflows/server-integration-tests.yml"
-      - "install/kubernetes/helm/meshery-operator/**"
-  pull_request:
-    branches:
-      - master
-    paths:
-      - "server/**"
-      - "Makefile"
-      - ".github/workflows/server-integration-tests.yml"
-      - "install/kubernetes/helm/meshery-operator/**"
+    branches: ["exp-**"]
 
 permissions:
   contents: read
@@ -23,6 +9,11 @@ permissions:
 jobs:
   server-integration-test-with-meshsync:
     name: Integration test with meshsync
+    strategy:
+      fail-fast: false
+      matrix:
+        # none: the server as it is. The others break the deploy on purpose.
+        broken: [none, nothing-arrives, value-lost, undeploy-does-nothing]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -42,6 +33,10 @@ jobs:
 
       - name: file system info 00
         run: df -h
+
+      - name: Break the deploy on purpose
+        if: matrix.broken != 'none'
+        run: python3 .github/exp-break.py ${{ matrix.broken }} && git diff
 
         # TODO  think about if we could reuse image build from ui-and-server build workflow?
       - name: Build meshery image
@@ -73,11 +68,14 @@ jobs:
       - name: Integration tests run
         run: make server-integration-tests-meshsync-run
 
+      - name: Deploy a design and check the cluster
+        run: make server-integration-tests-deploy-design
+
       - name: Upload sqlite file
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: meshery-integration-test-meshsync-mesherydb-file
+          name: meshery-integration-test-meshsync-mesherydb-file-${{ matrix.broken }}
           path: meshery-integration-test-meshsync-mesherydb.sql
           if-no-files-found: warn
 
