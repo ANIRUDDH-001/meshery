@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [big, broker]
+        case: [rounds]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -43,7 +43,7 @@ jobs:
         run: |
           export KUBECONFIG=$PWD/kubeconfig
           if [ ${{ matrix.case }} = big ]; then CASE=big ./driver 60 pr 172.30.0.12 $PWD/meshsync-pr
-          else CASE=broker ./driver 45 master 172.30.0.11 $PWD/meshsync-master pr 172.30.0.12 $PWD/meshsync-pr; fi
+          else CASE=rounds ./driver 45 master 172.30.0.11 $PWD/meshsync-master pr 172.30.0.12 $PWD/meshsync-pr; fi
       - name: Logs of MeshSync
         if: always()
         run: |

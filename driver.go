@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -415,6 +416,64 @@ func brokerDown(sides []*side, wait int) {
 	}
 }
 
+// first tells from the broker's own list who connected first after its restart.
+func (s *side) first() string {
+	r, err := http.Get("http://" + s.host + ":8222/connz")
+	if err != nil {
+		return err.Error()
+	}
+	defer r.Body.Close()
+	var z struct {
+		Connections []struct {
+			Cid   int
+			Name  string
+			Start time.Time
+		}
+	}
+	must(json.NewDecoder(r.Body).Decode(&z))
+	if len(z.Connections) != 2 {
+		return fmt.Sprintf("%d connections", len(z.Connections))
+	}
+	a, b := z.Connections[0], z.Connections[1]
+	if b.Start.Before(a.Start) {
+		a, b = b, a
+	}
+	who := "MeshSync"
+	if a.Name == "stand-in" {
+		who = "Meshery"
+	}
+	return fmt.Sprintf("%s first, by %.1f s", who, b.Start.Sub(a.Start).Seconds())
+}
+
+// brokerRounds repeats the outage of the NATS server. Every side has its own objects and its own rounds.
+func brokerRounds(sides []*side, rounds int) {
+	docker := func(a ...string) { must(exec.Command("docker", a...).Run()) }
+	var wg sync.WaitGroup
+	for _, s := range sides {
+		wg.Go(func() {
+			for r := range rounds {
+				p := fmt.Sprintf("r%d-%s-", r, s.name)
+				each(5, func(i int) { create(fmt.Sprintf("%sdel-%d", p, i)) })
+				if _, ok := until(30, func() bool { return s.count(p) == 5 }); !ok {
+					say("INVALID broker %s round %d", s.name, r)
+				}
+				docker("stop", "nats-"+s.name)
+				each(5, func(i int) { remove(fmt.Sprintf("%sdel-%d", p, i)) })
+				create(p + "new")
+				time.Sleep(3 * time.Second)
+				docker("start", "nats-"+s.name)
+				time.Sleep(15 * time.Second)
+				who, gone, made := s.first(), s.count(p+"del-"), s.count(p+"new")
+				s.ask()
+				time.Sleep(4 * time.Second)
+				say("RESULT broker %-6s round %d | %-26s | deleted still shown=%d of 5, made during the outage shown=%d of 1 | after a snapshot request: %d of 5, %d of 1",
+					s.name, r, who, gone, made, s.count(p+"del-"), s.count(p+"new"))
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func main() {
 	wait, err := strconv.Atoi(os.Args[1])
 	must(err)
@@ -427,7 +486,7 @@ func main() {
 	var sides []*side
 	for a := os.Args[2:]; len(a) >= 3; a = a[3:] {
 		s := &side{name: a[0], host: a[1], bin: a[2], rows: map[string]row{}, dropped: map[string]string{}}
-		s.nc, err = nats.Connect("nats://"+s.host+":4222", nats.MaxReconnects(-1))
+		s.nc, err = nats.Connect("nats://"+s.host+":4222", nats.MaxReconnects(-1), nats.Name("stand-in"))
 		must(err)
 		s.attach(false)
 		s.run()
@@ -440,6 +499,8 @@ func main() {
 		churn(sides, 60) // now with 4500 other objects, so every inventory of ConfigMaps takes several messages
 	case "broker":
 		brokerDown(sides, wait)
+	case "rounds":
+		brokerRounds(sides, 10)
 	}
 	for _, s := range sides {
 		s.stop()
