@@ -1,0 +1,51 @@
+name: MeshSync 851 on a real cluster
+on:
+  push:
+    branches: ["exp-27155-**"]
+permissions:
+  contents: read
+jobs:
+  cluster:
+    name: ${{ matrix.list }}
+    strategy:
+      fail-fast: false
+      matrix:
+        list: [short-list, built-in-list]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with: {repository: meshery/meshsync, ref: 10ded4bbceed730b2c867c1af04f453094d43942, path: base}
+      - uses: actions/checkout@v6
+        with: {repository: meshery/meshsync, ref: 6cd5362549034e04957f363e644b5b7e0f3ef27d, path: pr}
+      - uses: actions/setup-go@v6
+        with: {go-version: 1.27.5, cache-dependency-path: pr/go.sum}
+      - name: Build
+        run: |
+          mkdir -p pr/x851 && cp driver.go pr/x851/main.go
+          (cd base && go build -o ../meshsync-master .)
+          (cd pr && go build -o ../meshsync-pr . && go build -o ../driver ./x851)
+      - name: Cluster and brokers
+        run: |
+          kind create cluster --name x851
+          kind get kubeconfig --name x851 > kubeconfig
+          for b in master pr; do docker run -d --name nats-$b nats:2.12-alpine -m 8222; done
+          export KUBECONFIG=$PWD/kubeconfig
+          kubectl version; kubectl apply -f meshsync-crd.yaml; kubectl create ns meshery
+          kubectl wait --for=condition=Established crd/meshsyncs.meshery.io
+          if [ ${{ matrix.list }} = short-list ]; then
+            E='\"Events\":[\"ADDED\",\"MODIFIED\",\"DELETED\"]'
+            SPEC="{\"watch-list\":{\"data\":{\"whitelist\":\"[{\\\"Resource\\\":\\\"configmaps.v1.\\\",$E},{\\\"Resource\\\":\\\"secrets.v1.\\\",$E}]\"}}}"
+          else SPEC='{}'; fi
+          echo '{"apiVersion":"meshery.io/v1alpha2","kind":"MeshSync","metadata":{"name":"meshery-meshsync","namespace":"meshery"},"spec":'"$SPEC"'}' | tee /dev/stderr | kubectl apply -f -
+      - name: Test
+        run: |
+          export KUBECONFIG=$PWD/kubeconfig
+          ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' nats-$1; }
+          if [ ${{ matrix.list }} = short-list ]; then
+            LONG=1 ./driver 45 master $(ip master) $PWD/meshsync-master pr $(ip pr) $PWD/meshsync-pr
+          else ./driver 170 pr $(ip pr) $PWD/meshsync-pr; fi
+      - name: Logs of MeshSync
+        if: always()
+        run: for f in log-*; do echo "== $f"; grep -ciE "inventor" $f; grep -iE "inventor|panic|level=error" $f | cut -c1-300 | sort | uniq -c | sort -rn | head -30; tail -15 $f | cut -c1-300; done
