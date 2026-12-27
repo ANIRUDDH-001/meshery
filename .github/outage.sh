@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Test for meshery issue 27155 on a throwaway kind cluster. Usage: outage.sh operator|embedded
+# Test for meshery issue 27155 on a throwaway kind cluster. Usage: outage.sh operator|embedded server|meshsync|both|broker
 # Everything is the released software, nothing is changed: Meshery Server from master (abed9bfc), the operator chart,
 # its broker and its MeshSync. The server keeps its database on a volume, so it survives a restart.
 set -uo pipefail
-MODE=$1; NS=outage-test; M="kubectl -n meshery"; T="kubectl -n $NS"; N=5
+MODE=$1; CASE=$2; NS=outage-test; M="kubectl -n meshery"; T="kubectl -n $NS"; N=5
 API=http://127.0.0.1:19081; COOKIE='Cookie: meshery-provider=Local;'
 say() { echo "$(date +%T) $*"; }
 die() { say "ABORT: $*"; $M get pod; $M logs deployment/meshery --tail=60; $M logs deployment/meshery-meshsync --tail=40; exit 1; }
@@ -32,6 +32,8 @@ names() { # ConfigMaps of the test namespace that Meshery shows
 }
 count() { names | grep -c "^$1" ; }
 real() { $T get configmap -o name | sed 's|.*/||' | grep -c "^$1"; }
+# What the UI calls when somebody opens Meshery. After a restart the server connects to the cluster only then.
+sync() { curl -s --max-time 60 -o /dev/null -w '%{http_code}' -H "$COOKIE" "$API/api/system/sync"; }
 wait_for() { # prefix, wanted number, seconds
   local s=$SECONDS; while [ "$(count "$1")" != "$2" ]; do [ $((SECONDS - s)) -lt "$3" ] || return 1; sleep 2; done; echo $((SECONDS - s)); }
 
@@ -44,10 +46,13 @@ done
 say "mode $MODE: Meshery shows the cluster. Images:"
 $M get pod -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.image}{" "}{.imageID}{"\n"}{end}{end}'
 
+pods() { case $1 in
+  "$S") $M get pod -l app.kubernetes.io/name=meshery -o name | grep .;;
+  *) $M get pod -o name | grep "^pod/${1#*/}-";; esac; }
 scale() { # kind/name replicas
   $M scale "$1" --replicas="$2" > /dev/null
-  if [ "$2" = 0 ]; then
-    for i in $(seq 1 60); do [ "$($M get "$1" -o jsonpath='{.status.replicas}')" -gt 0 ] 2> /dev/null || return 0; sleep 1; done; die "$1 does not stop"
+  if [ "$2" = 0 ]; then # until its pod is really gone, not only told to stop
+    for i in $(seq 1 90); do pods "$1" > /dev/null || return 0; sleep 1; done; die "$1 does not stop"
   else $M rollout status "$1" --timeout=240s > /dev/null || die "$1 does not start"; fi
 }
 S=deployment/meshery; Y=deployment/meshery-meshsync; B=statefulset/meshery-nats
@@ -60,16 +65,20 @@ run() { # case, then what is down
   if [ "$MODE" = operator ] && [ $# -gt 0 ]; then $M scale deployment/meshery-operator --replicas=0 > /dev/null; sleep 3; fi
   for d in "$@"; do scale "$d" 0; done; [ $# = 0 ] || sleep 5
   $T delete configmap $(seq -f "$c-del-%g" 1 $N) > /dev/null; $T create configmap "$c-new" --from-literal=k=v > /dev/null; sleep 3
-  for d in "$@"; do say "$c: $d has $($M get "$d" -o jsonpath='{.spec.replicas}') replicas during the deletes"; done
+  for d in "$@"; do say "$c: $d has $($M get "$d" -o jsonpath='{.spec.replicas}') replicas and $(pods "$d" | wc -l) pods during the deletes"; done
   for d in $(echo "$@" | tac -s' '); do scale "$d" 1; done
-  t=$(wait_for "$c-new" 1 420) || say "$c: the ConfigMap made during the outage did NOT show up in 7 minutes"
+  if [ $# -gt 0 ]; then
+    if [ "$c" = server ]; then sleep 60; say "$c: 60 s after the restart, nobody opened Meshery yet: new one shown $(count "$c-new") of 1"; fi
+    for i in $(seq 1 10); do s=$(sync); [ "$s" = 200 ] && break; sleep 3; done; say "$c: opened Meshery (GET /api/system/sync: $s)"
+  fi
+  t=$(wait_for "$c-new" 1 300) || say "$c: INVALID, not connected again: the ConfigMap made during the outage did not show up in 5 minutes"
   sleep 60
   say "RESULT $c: deleted ones still shown $(count "$c-del-") of $N (in the cluster: $(real "$c-del-")), kept one shown $(count "$c-keep") of 1, new one shown $(count "$c-new") of 1 after ${t:-?} s"
 }
 run control
-if [ "$MODE" = operator ]; then
-  run server "$S"; run meshsync "$Y"; run both "$S" "$Y"; run broker "$B"
-else run server "$S"; fi
+case $CASE in
+  server) run server $S;; meshsync) run meshsync $Y;; both) run both $S $Y;; broker) run broker $B;; *) die "unknown case $CASE";;
+esac
 
 summary() { for c in $CASES; do echo -n " $c=$(count "$c-del-")"; done; echo " kept=$(names | grep -c -- '-keep$')"; }
 say "SUMMARY before the resync:$(summary)"
@@ -83,10 +92,13 @@ spec:
   names: {plural: things, singular: thing, kind: Thing, listKind: ThingList}
   versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object}}}]
 Y
-L=$Y; [ "$MODE" = operator ] || L=$S
-sleep 150; say "log lines about a resync since then:"; $M logs "$L" --since=155s | grep -iE "resync|restart.*discover|discovery" | cut -c1-220 | sort | uniq -c | head -8
+sleep 5; echo '{"apiVersion":"outage.example.com/v1","kind":"Thing","metadata":{"name":"thing-1"}}' | $T create -f - > /dev/null
+# MeshSync can only see the new kind after a resync, so this shows that one took place.
+thing() { curl -s --max-time 20 -G -H "$COOKIE" "$API/api/system/meshsync/resources" --data-urlencode "clusterIds=[\"$CLUSTER\"]" -d kind=Thing -d pagesize=5 | jq -r '.resources[]?.metadata.name'; }
+for i in $(seq 1 120); do [ "$(thing)" = thing-1 ] && break; sleep 2; done; sleep 30
+say "resync: the object of the new kind is shown: '$(thing)'"
 say "SUMMARY after a MeshSync resync:$(summary)"
-ID=$(curl -s -H "$COOKIE" "$API/api/integrations/connections?page=0&pagesize=100" | jq -r '[.connections[] | select(.kind == "kubernetes")][0].id')
+ID=$(curl -s -H "$COOKIE" "$API/api/system/kubernetes/contexts?page=0&pagesize=10" | jq -r '.contexts[0].connectionId')
 curl -s -w ' (flush: %{http_code})\n' -X POST -H "$COOKIE" -H 'Content-Type: application/json' -d '{"action":"flushMeshsync"}' "$API/api/integrations/connections/$ID/actions" | cut -c1-300
 wait_for control-keep 1 200 > /dev/null; sleep 45
 say "SUMMARY after Flush MeshSync:$(summary)"
