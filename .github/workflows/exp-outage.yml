@@ -1,0 +1,24 @@
+name: Deletes while Meshery is down
+on:
+  push:
+    branches: ["exp-27155-**"]
+permissions:
+  contents: read
+jobs:
+  outage:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [operator, embedded]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+      - run: bash .github/outage.sh ${{ matrix.mode }}
+      - name: Logs
+        if: always()
+        run: |
+          kubectl -n meshery get pod
+          kubectl -n meshery logs deployment/meshery --tail=150 || true
+          kubectl -n meshery logs deployment/meshery-meshsync --tail=80 || true
