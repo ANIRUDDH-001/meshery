@@ -1,0 +1,63 @@
+name: dry run and pod order
+on:
+  push:
+    branches: [exp-dry-run-pod-order]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: {v: [pr, sa]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: ci}
+      - uses: actions/checkout@v4
+        with: {repository: meshery/meshery, ref: 0d2c6d78e62e0ed2d5f98c3b17126a04edd373f0, path: src, fetch-depth: 0, filter: "blob:none", sparse-checkout: "server\nmesheryctl\ndocs/content/en/concepts"}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: src/go.mod, cache: false}
+      - name: tests of the touched packages
+        working-directory: src
+        run: |
+          git apply ../ci/${{ matrix.v }}.patch
+          test -z "$(git diff --name-only -- '*.go' | xargs gofmt -l)"
+          go vet ./server/models/pattern/... ./server/handlers/
+          go test ./server/models/pattern/... ./server/handlers/ > /tmp/t.txt 2>&1 || { grep -E '^ *--- FAIL|_test.go:|^FAIL' /tmp/t.txt | head -40; exit 1; }
+          grep -E '^ok' /tmp/t.txt
+      - name: every part of the fix taken out must fail a test
+        working-directory: src
+        run: python3 ../ci/mut.py ${{ matrix.v }}
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix: {v: [pr, sa]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: ci}
+      - uses: actions/checkout@v4
+        with: {repository: meshery/meshery, ref: 0d2c6d78e62e0ed2d5f98c3b17126a04edd373f0, path: src, fetch-depth: 0, filter: "blob:none", sparse-checkout: "server\nmesheryctl\ndocs/content/en/concepts"}
+      - name: free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: build master and the fix
+        run: |
+          mkdir -p out
+          b() { docker run --rm -v "$PWD/src:/src" -v "$PWD/gc:/root/.cache/go-build" -v "$PWD/gm:/go/pkg/mod" -v "$PWD/out:/out" -w /src/server/cmd -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false golang:1.26.11 go build -ldflags="-w -s -X main.version=v1.0.88 -X main.releasechannel=edge" -tags draft -o "/out/meshery-$1" .; }
+          b base
+          git -C src apply ../ci/${{ matrix.v }}.patch
+          b ${{ matrix.v }}
+      - name: deploy on a kind cluster
+        run: |
+          sudo mkdir -p /root/a-dry /root/e2eproof/bin
+          sudo cp out/meshery-* ci/*.py /root/a-dry/
+          for t in kind kubectl; do sudo cp "$(command -v $t)" /root/e2eproof/bin/; done
+          s=run.py; [ ${{ matrix.v }} = pr ] || s=sa.py
+          sudo python3 /root/a-dry/$s "$PWD/res"
+          cat res/*.txt
+          grep -q "^RESULT ${{ matrix.v }}" res/*.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "live-${{ matrix.v }}", path: res}

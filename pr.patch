@@ -1,0 +1,274 @@
+diff --git a/docs/content/en/concepts/architecture/deployment-engine/index.md b/docs/content/en/concepts/architecture/deployment-engine/index.md
+index 4625394d1d19..4d5064ebc83b 100644
+--- a/docs/content/en/concepts/architecture/deployment-engine/index.md
++++ b/docs/content/en/concepts/architecture/deployment-engine/index.md
+@@ -91,6 +91,8 @@ The deploy endpoint's `dryRun`, `skipCRD`, `verify`, and `upgrade` query paramet
+ 
+ **A dry run does not exercise the adapter path.** Dry runs are performed against the Kubernetes API server of each selected cluster, for every component. This makes a dry run a check of your Kubernetes objects, not a rehearsal of an adapter's behavior.
+ 
++**A dry run cannot check a custom resource before its kind exists.** When a design contains a `CustomResourceDefinition` and the cluster does not serve the kind yet, the custom resources of that kind pass the dry run without a check of their values. The deployment applies the definition first, and the cluster then validates them. Once the kind is served, a dry run checks them like any other component.
++
+ ## Related reading
+ 
+ - [Designs]({{< ref "concepts/logical/designs.md" >}}) - the deployable unit
+diff --git a/server/handlers/design_engine_handler.go b/server/handlers/design_engine_handler.go
+index 62bc62d901f6..56e297898698 100644
+--- a/server/handlers/design_engine_handler.go
++++ b/server/handlers/design_engine_handler.go
+@@ -38,6 +38,8 @@ import (
+ 	kubeerror "k8s.io/apimachinery/pkg/api/errors"
+ 	meta "k8s.io/apimachinery/pkg/api/meta"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
++	"k8s.io/apimachinery/pkg/runtime/schema"
+ 	"k8s.io/client-go/restmapper"
+ 
+ 	patternHelpers "github.com/meshery/meshkit/models/patterns"
+@@ -442,11 +444,12 @@ func (sap *serviceActionProvider) Mutate(p *pattern.PatternFile) {
+ }
+ 
+ // DryRun executes server-side dry-run validation of the specified components across all target Kubernetes contexts.
+-// It pre-scans declared namespaces in the design to handle dependencies and initializes discovery RESTMappers per cluster.
++// It pre-scans declared namespaces and kinds in the design to handle dependencies and initializes discovery RESTMappers per cluster.
+ // Returns ComponentName -> ContextID -> Response.
+ func (sap *serviceActionProvider) DryRun(comps []*component.ComponentDefinition) (resp map[string]map[string]patterncore.DryRunResponseWrapper, err error) {
+-	// 1. Scan all components in the design/pattern and collect declared namespaces
++	// 1. Scan all components in the design/pattern and collect declared namespaces and kinds
+ 	declaredNamespaces := collectDeclaredNamespaces(comps)
++	declaredKinds := collectDeclaredKinds(comps)
+ 
+ 	// 2. Initialize meshkube.Client and DiscoveryRESTMapper ONCE per target cluster before looping over components
+ 	type clusterContext struct {
+@@ -475,7 +478,11 @@ func (sap *serviceActionProvider) DryRun(comps []*component.ComponentDefinition)
+ 	// 3. Loop over components and dry-run them across initialized clusters
+ 	for _, cmp := range comps {
+ 		for ctxID, cluster := range clusters {
+-			dResp, err := dryRunComponent(cluster.client, cmp, sap.opIsDelete, cluster.mapper, declaredNamespaces)
++			dResp, err := dryRunComponent(cluster.client, cmp, sap.opIsDelete, k8s.DryRunOptions{
++				RESTMapper:         cluster.mapper,
++				DeclaredNamespaces: declaredNamespaces,
++				DeclaredKinds:      declaredKinds,
++			})
+ 			if err != nil {
+ 				return resp, err
+ 			}
+@@ -505,6 +512,29 @@ func collectDeclaredNamespaces(comps []*component.ComponentDefinition) map[strin
+ 	return declaredNamespaces
+ }
+ 
++// collectDeclaredKinds returns the kinds, in each version served, that the custom resource definitions of the design
++// add to the cluster on deploy.
++func collectDeclaredKinds(comps []*component.ComponentDefinition) map[schema.GroupVersionKind]bool {
++	declaredKinds := make(map[schema.GroupVersionKind]bool)
++	for _, cmp := range comps {
++		if cmp == nil || cmp.Component.Kind != "CustomResourceDefinition" {
++			continue
++		}
++		group, _, _ := unstructured.NestedString(cmp.Configuration, "spec", "group")
++		kind, _, _ := unstructured.NestedString(cmp.Configuration, "spec", "names", "kind")
++		spec, _ := cmp.Configuration["spec"].(map[string]interface{})
++		versions, _ := spec["versions"].([]interface{})
++		for _, v := range versions {
++			version, _ := v.(map[string]interface{})
++			name, _ := version["name"].(string)
++			if served, _ := version["served"].(bool); served && group != "" && kind != "" && name != "" {
++				declaredKinds[schema.GroupVersionKind{Group: group, Version: name, Kind: kind}] = true
++			}
++		}
++	}
++	return declaredKinds
++}
++
+ // getNamespaceNameFromComponent returns the name a Namespace component is created with on deploy.
+ // meshkit's converter.CreateK8sResourceStructure sets metadata.name to the component's DisplayName and
+ // ignores metadata.name in the configuration, so DisplayName is the only name dry-run may register.
+@@ -516,12 +546,9 @@ func getNamespaceNameFromComponent(cmp *component.ComponentDefinition) string {
+ }
+ 
+ // dryRunComponent executes dry-run validation for a single component against a Kubernetes cluster client,
+-// applying discovery REST mapping and in-design declared namespace suppression options.
+-func dryRunComponent(cl *meshkube.Client, cmd *component.ComponentDefinition, isDelete bool, mapper meta.RESTMapper, declaredNamespaces map[string]bool) (patterncore.DryRunResponseWrapper, error) {
+-	st, ok, err := k8s.DryRunHelper(cl, *cmd, isDelete, k8s.DryRunOptions{
+-		RESTMapper:         mapper,
+-		DeclaredNamespaces: declaredNamespaces,
+-	})
++// applying the discovery REST mapping and the namespaces and kinds declared in the design from opts.
++func dryRunComponent(cl *meshkube.Client, cmd *component.ComponentDefinition, isDelete bool, opts k8s.DryRunOptions) (patterncore.DryRunResponseWrapper, error) {
++	st, ok, err := k8s.DryRunHelper(cl, *cmd, isDelete, opts)
+ 	cmpCopy := *cmd
+ 	dResp := patterncore.DryRunResponseWrapper{Success: ok, Component: &cmpCopy}
+ 	if ok {
+diff --git a/server/handlers/design_engine_handler_test.go b/server/handlers/design_engine_handler_test.go
+index b3861d20eb9a..ff2fa7dd355d 100644
+--- a/server/handlers/design_engine_handler_test.go
++++ b/server/handlers/design_engine_handler_test.go
+@@ -17,6 +17,7 @@ import (
+ 	"github.com/google/go-cmp/cmp/cmpopts"
+ 	"github.com/meshery/meshery/server/models"
+ 	patterncore "github.com/meshery/meshery/server/models/pattern/core"
++	"github.com/meshery/meshery/server/models/pattern/patterns/k8s"
+ 	"github.com/meshery/meshery/server/models/pattern/planner"
+ 	"github.com/meshery/meshery/server/models/pattern/stages"
+ 	"github.com/meshery/meshkit/database"
+@@ -190,6 +191,30 @@ func TestCollectDeclaredNamespaces(t *testing.T) {
+ 	}
+ }
+ 
++// TestCollectDeclaredKinds pins that only what a custom resource definition will serve counts as declared.
++func TestCollectDeclaredKinds(t *testing.T) {
++	crd := func(group string) *component.ComponentDefinition {
++		c := mutateTestComponent("widgets.example.com", "CustomResourceDefinition")
++		c.Configuration = map[string]interface{}{"spec": map[string]interface{}{
++			"group": group,
++			"names": map[string]interface{}{"kind": "Widget", "plural": "widgets"},
++			"versions": []interface{}{
++				map[string]interface{}{"name": "v1", "served": true},
++				map[string]interface{}{"name": "v1beta1", "served": false},
++			},
++		}}
++		return c
++	}
++	empty := mutateTestComponent("empty", "CustomResourceDefinition")
++
++	got := collectDeclaredKinds([]*component.ComponentDefinition{crd("example.com"), crd(""), empty, mutateTestComponent("web", "Deployment"), nil})
++
++	want := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
++	if len(got) != 1 || !got[want] {
++		t.Fatalf("got %v, want only %v declared", got, want)
++	}
++}
++
+ // fakeCluster is a stand-in API server for DryRun tests. It serves discovery for core/v1 and
+ // networking.k8s.io/v1 unless discovery is broken, records the path of every dry-run request, and
+ // answers dry-runs with the response chosen by respond.
+@@ -570,7 +595,7 @@ func TestDryRunComponent_PreservesComponentOnDelete(t *testing.T) {
+ 		KubeClient: kubernetes.New(rClient),
+ 	}
+ 
+-	dResp, err := dryRunComponent(fakeClient, cmp, true, nil, nil)
++	dResp, err := dryRunComponent(fakeClient, cmp, true, k8s.DryRunOptions{})
+ 	if err != nil {
+ 		t.Fatalf("unexpected error: %v", err)
+ 	}
+diff --git a/server/models/pattern/patterns/k8s/k8s.go b/server/models/pattern/patterns/k8s/k8s.go
+index aad4d6ec9738..09dec6d79abc 100644
+--- a/server/models/pattern/patterns/k8s/k8s.go
++++ b/server/models/pattern/patterns/k8s/k8s.go
+@@ -126,14 +126,16 @@ func waitUntilServed(ctx context.Context, cluster rest.Interface, crd map[string
+ }
+ 
+ // DryRunOptions encapsulates configuration parameters for dry-run validation,
+-// including a discovery RESTMapper for dynamic resource resolution and in-design declared namespaces.
++// including a discovery RESTMapper for dynamic resource resolution, in-design declared namespaces and the kinds
++// that the design's own custom resource definitions add to the cluster.
+ type DryRunOptions struct {
+ 	RESTMapper         meta.RESTMapper
+ 	DeclaredNamespaces map[string]bool
++	DeclaredKinds      map[schema.GroupVersionKind]bool
+ }
+ 
+ // DryRunHelper performs server-side dry-run validation for a component definition against the client's cluster,
+-// using opts for discovery-based resource resolution and in-design declared namespaces.
++// using opts for discovery-based resource resolution and in-design declared namespaces and kinds.
+ func DryRunHelper(client *meshkube.Client, comp component.ComponentDefinition, isDelete bool, opts DryRunOptions) (st map[string]interface{}, success bool, err error) {
+ 	if client == nil || client.KubeClient == nil {
+ 		return nil, false, ErrDryRun(fmt.Errorf("kubernetes client is nil"), "")
+@@ -151,6 +153,13 @@ func dryRun(rClient rest.Interface, k8sResource map[string]interface{}, namespac
+ 		return nil, false, ErrDryRun(fmt.Errorf("RESTClient is nil"), "")
+ 	}
+ 
++	// Deploy applies a definition, and waits until the cluster serves it, before the custom resources of its kind.
++	// Until then the cluster cannot validate them, and that is not a reason to fail the dry-run: pass the workload
++	// itself, as for a namespace this design creates.
++	if !isDelete && isServedOnlyAfterDeploy(k8sResource, opts) {
++		return k8sResource, true, nil
++	}
++
+ 	// A namespaced kind without a configured namespace is sent to the one its body carries (usually "default"), so
+ 	// the namespace checks below must name that namespace, not the empty one.
+ 	if namespace == "" {
+@@ -219,6 +228,19 @@ func dryRun(rClient rest.Interface, k8sResource map[string]interface{}, namespac
+ 	return st, success, reqErr
+ }
+ 
++// isServedOnlyAfterDeploy reports whether the cluster does not serve the kind of k8sResource in its version yet, but
++// a custom resource definition of the design adds it. Without a RESTMapper it is not known what the cluster serves.
++func isServedOnlyAfterDeploy(k8sResource map[string]interface{}, opts DryRunOptions) bool {
++	apiVersion, _ := k8sResource["apiVersion"].(string)
++	kind, _ := k8sResource["kind"].(string)
++	gvk := schema.FromAPIVersionAndKind(apiVersion, kind)
++	if opts.RESTMapper == nil || !opts.DeclaredKinds[gvk] {
++		return false
++	}
++	_, err := opts.RESTMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
++	return meta.IsNoMatchError(err)
++}
++
+ // dryRunUpdate dry-runs replacing the live object with k8sResource, which is what deploy does when the object
+ // already exists. k8sResource itself is not changed.
+ func dryRunUpdate(rClient rest.Interface, k8sResource map[string]interface{}, namespace string, mapper meta.RESTMapper) (st map[string]interface{}, success bool, err error) {
+diff --git a/server/models/pattern/patterns/k8s/k8s_test.go b/server/models/pattern/patterns/k8s/k8s_test.go
+index c4f48b43a45d..9a1693d6d907 100644
+--- a/server/models/pattern/patterns/k8s/k8s_test.go
++++ b/server/models/pattern/patterns/k8s/k8s_test.go
+@@ -550,6 +550,60 @@ func TestDryRun_InDesignNamespaces_DefaultAlsoNotFound(t *testing.T) {
+ 	}
+ }
+ 
++// TestDryRun_InDesignKinds covers custom resources whose definition is part of the same design: the cluster serves
++// their kind only after deploy has applied the definition.
++func TestDryRun_InDesignKinds(t *testing.T) {
++	const group = "example.com"
++	declared := map[schema.GroupVersionKind]bool{{Group: group, Version: "v2", Kind: "Widget"}: true}
++	servesV1 := meta.NewDefaultRESTMapper(nil)
++	servesV1.Add(schema.GroupVersionKind{Group: group, Version: "v1", Kind: "Widget"}, meta.RESTScopeNamespace)
++	servesV2 := meta.NewDefaultRESTMapper(nil)
++	servesV2.Add(schema.GroupVersionKind{Group: group, Version: "v2", Kind: "Widget"}, meta.RESTScopeNamespace)
++
++	for _, tt := range []struct {
++		name         string
++		version      string
++		isDelete     bool
++		opts         DryRunOptions
++		wantSuccess  bool
++		wantRequests int
++	}{
++		{name: "the design defines the kind", version: "v2", opts: DryRunOptions{RESTMapper: newTestRESTMapper(), DeclaredKinds: declared}, wantSuccess: true},
++		{name: "the design adds a version to a kind the cluster serves", version: "v2", opts: DryRunOptions{RESTMapper: servesV1, DeclaredKinds: declared}, wantSuccess: true},
++		{name: "nothing defines the kind", version: "v2", opts: DryRunOptions{RESTMapper: newTestRESTMapper()}, wantRequests: 1},
++		{name: "the definition does not serve the version", version: "v3", opts: DryRunOptions{RESTMapper: newTestRESTMapper(), DeclaredKinds: declared}, wantRequests: 1},
++		{name: "the cluster serves the kind already and refuses the resource", version: "v2", opts: DryRunOptions{RESTMapper: servesV2, DeclaredKinds: declared}, wantRequests: 1},
++		{name: "it is not known what the cluster serves", version: "v2", opts: DryRunOptions{DeclaredKinds: declared}, wantRequests: 1},
++		{name: "undeploy", version: "v2", isDelete: true, opts: DryRunOptions{RESTMapper: newTestRESTMapper(), DeclaredKinds: declared}, wantRequests: 1},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			requests := 0
++			rClient := newFakeRESTClient(func(*http.Request) (*http.Response, error) {
++				requests++
++				return jsonResponse(http.StatusNotFound, map[string]interface{}{
++					"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404,
++					"message": "the server could not find the requested resource",
++				})
++			})
++			resource := map[string]interface{}{
++				"apiVersion": group + "/" + tt.version,
++				"kind":       "Widget",
++				"metadata":   map[string]interface{}{"name": "my-widget", "namespace": "default"},
++				"spec":       map[string]interface{}{"size": 3},
++			}
++
++			st, success, err := dryRun(rClient, resource, "default", tt.isDelete, tt.opts)
++
++			if success != tt.wantSuccess || requests != tt.wantRequests {
++				t.Fatalf("got success=%v after %d requests (err=%v, st=%v), want success=%v after %d", success, requests, err, st, tt.wantSuccess, tt.wantRequests)
++			}
++			if tt.wantSuccess && (err != nil || !reflect.DeepEqual(st, resource)) {
++				t.Errorf("got st=%v err=%v, want the custom resource itself", st, err)
++			}
++		})
++	}
++}
++
+ // TestGetNamespaceForComponent tests extraction and defaulting of namespaces from component definition configuration and metadata.
+ func TestGetNamespaceForComponent(t *testing.T) {
+ 	t.Run("extracts namespace from metadata.namespace", func(t *testing.T) {
