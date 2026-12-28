@@ -1,0 +1,26 @@
+name: Deploy with a namespace-limited user
+on:
+  push:
+    branches: ["exp-20853-**"]
+permissions:
+  contents: read
+jobs:
+  limited:
+    name: ${{ matrix.server }}-${{ matrix.user }}
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [before, after]
+        user: [namespace-only, namespace-and-cluster-id, admin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: {sparse-checkout: .github}
+      - run: bash .github/limited.sh ${{ matrix.server }} ${{ matrix.user }}
+      - name: Server log
+        if: always()
+        run: docker logs meshery 2>&1 | grep -vE 'register|Registered' | tail -120
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "answers-${{ matrix.server }}-${{ matrix.user }}", path: answers/}
