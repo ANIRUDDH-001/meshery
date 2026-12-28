@@ -1,0 +1,35 @@
+name: MeshSync 839 under load
+on:
+  push:
+    branches: [exp-839-load]
+permissions:
+  contents: read
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: w}
+      - uses: actions/checkout@v4
+        with: {repository: meshery/meshsync, ref: 1a38b05fc7f39a0ed6bd94ce49e01eca59006d9a, path: pr, fetch-depth: 0}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: pr/go.mod, cache: false}
+      - name: build base, the pull request, and the pull request with a 2 s wait
+        env: {CGO_ENABLED: "0"}
+        run: |
+          B=$(git -C pr merge-base HEAD f21b216ccfd9b7d40d339ab15bc8ccdf95e4b9d9); echo "base $B"
+          git -C pr worktree add -q ../base "$B"
+          (cd base && go build -o ../w/meshsync-base .)
+          (cd pr && go build -o ../w/meshsync-pr .)
+          diff pr/internal/output/queue.go w/queue_2s.go || true
+          cp w/queue_2s.go pr/internal/output/queue.go
+          (cd pr && go build -o ../w/meshsync-pr2s .)
+          mkdir pr/zz_obs && cp w/obs/*.go pr/zz_obs/ && (cd pr && go build -o ../w/observer ./zz_obs)
+      - run: |
+          nproc
+          sudo env "PATH=$PATH" bash w/run.sh 4000 6 1
+          python3 w/drops.py w/out2s
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: load, path: w/out2s}
