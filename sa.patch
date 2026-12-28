@@ -118,10 +118,10 @@ index 6ce949a082f3..5bbb59cef015 100644
  
  	return &Plan{design, g}, nil
 diff --git a/server/models/pattern/planner/planner_test.go b/server/models/pattern/planner/planner_test.go
-index 87213664fb7d..b2ba583c852f 100644
+index 87213664fb7d..d1ab9c05de81 100644
 --- a/server/models/pattern/planner/planner_test.go
 +++ b/server/models/pattern/planner/planner_test.go
-@@ -673,3 +673,65 @@ func TestCreatePlanAcceptsAnIncompleteDefinition(t *testing.T) {
+@@ -673,3 +673,72 @@ func TestCreatePlanAcceptsAnIncompleteDefinition(t *testing.T) {
  		t.Errorf("edges %v, want none", plan.Edges)
  	}
  }
@@ -132,6 +132,12 @@ index 87213664fb7d..b2ba583c852f 100644
 +	if namespace != "" {
 +		comp.Configuration["metadata"] = map[string]interface{}{"namespace": namespace}
 +	}
++
++	return comp
++}
++
++func ofKind(comp *component.ComponentDefinition, apiVersion, kind string) *component.ComponentDefinition {
++	comp.Component = component.Component{Kind: kind, Version: apiVersion}
 +
 +	return comp
 +}
@@ -161,7 +167,8 @@ index 87213664fb7d..b2ba583c852f 100644
 +		{"service account of another name", newResource("api", "v1", "ServiceAccount"), newPod("app", "", map[string]interface{}{"serviceAccountName": "web"}), false},
 +		{"kind of another group", newResource("web", "example.com/v1", "ServiceAccount"), newPod("app", "", map[string]interface{}{"serviceAccountName": "web"}), false},
 +		{"pod without a spec", newResource("web", "v1", "ServiceAccount"), newResource("app", "v1", "Pod"), false},
-+		{"workload with a controller", newResource("web", "v1", "ServiceAccount"), newResource("app", "apps/v1", "Deployment"), false},
++		{"another kind with the same field", newResource("web", "v1", "ServiceAccount"), ofKind(newPod("app", "", map[string]interface{}{"serviceAccountName": "web"}), "example.com/v1", "Widget"), false},
++		{"workload with a controller", newResource("web", "v1", "ServiceAccount"), ofKind(newPod("app", "", map[string]interface{}{"template": map[string]interface{}{"spec": map[string]interface{}{"serviceAccountName": "web"}}}), "apps/v1", "Deployment"), false},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			for _, invert := range []bool{false, true} {

@@ -99,7 +99,7 @@ index 62bc62d901f6..56e297898698 100644
  	dResp := patterncore.DryRunResponseWrapper{Success: ok, Component: &cmpCopy}
  	if ok {
 diff --git a/server/handlers/design_engine_handler_test.go b/server/handlers/design_engine_handler_test.go
-index b3861d20eb9a..ff2fa7dd355d 100644
+index b3861d20eb9a..7ee815610706 100644
 --- a/server/handlers/design_engine_handler_test.go
 +++ b/server/handlers/design_engine_handler_test.go
 @@ -17,6 +17,7 @@ import (
@@ -110,7 +110,7 @@ index b3861d20eb9a..ff2fa7dd355d 100644
  	"github.com/meshery/meshery/server/models/pattern/planner"
  	"github.com/meshery/meshery/server/models/pattern/stages"
  	"github.com/meshery/meshkit/database"
-@@ -190,6 +191,30 @@ func TestCollectDeclaredNamespaces(t *testing.T) {
+@@ -190,6 +191,32 @@ func TestCollectDeclaredNamespaces(t *testing.T) {
  	}
  }
  
@@ -129,8 +129,10 @@ index b3861d20eb9a..ff2fa7dd355d 100644
 +		return c
 +	}
 +	empty := mutateTestComponent("empty", "CustomResourceDefinition")
++	otherKind := crd("other.example.com")
++	otherKind.Component.Kind = "Deployment"
 +
-+	got := collectDeclaredKinds([]*component.ComponentDefinition{crd("example.com"), crd(""), empty, mutateTestComponent("web", "Deployment"), nil})
++	got := collectDeclaredKinds([]*component.ComponentDefinition{crd("example.com"), crd(""), empty, otherKind, nil})
 +
 +	want := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
 +	if len(got) != 1 || !got[want] {
@@ -141,7 +143,7 @@ index b3861d20eb9a..ff2fa7dd355d 100644
  // fakeCluster is a stand-in API server for DryRun tests. It serves discovery for core/v1 and
  // networking.k8s.io/v1 unless discovery is broken, records the path of every dry-run request, and
  // answers dry-runs with the response chosen by respond.
-@@ -570,7 +595,7 @@ func TestDryRunComponent_PreservesComponentOnDelete(t *testing.T) {
+@@ -570,7 +597,7 @@ func TestDryRunComponent_PreservesComponentOnDelete(t *testing.T) {
  		KubeClient: kubernetes.New(rClient),
  	}
  
@@ -208,10 +210,24 @@ index aad4d6ec9738..09dec6d79abc 100644
  // already exists. k8sResource itself is not changed.
  func dryRunUpdate(rClient rest.Interface, k8sResource map[string]interface{}, namespace string, mapper meta.RESTMapper) (st map[string]interface{}, success bool, err error) {
 diff --git a/server/models/pattern/patterns/k8s/k8s_test.go b/server/models/pattern/patterns/k8s/k8s_test.go
-index c4f48b43a45d..9a1693d6d907 100644
+index c4f48b43a45d..0747c328a6c3 100644
 --- a/server/models/pattern/patterns/k8s/k8s_test.go
 +++ b/server/models/pattern/patterns/k8s/k8s_test.go
-@@ -550,6 +550,60 @@ func TestDryRun_InDesignNamespaces_DefaultAlsoNotFound(t *testing.T) {
+@@ -29,6 +29,13 @@ import (
+ 	"k8s.io/client-go/util/flowcontrol"
+ )
+ 
++// brokenRESTMapper stands for a cluster whose discovery fails, so it is not known which kinds it serves.
++type brokenRESTMapper struct{ meta.RESTMapper }
++
++func (brokenRESTMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMapping, error) {
++	return nil, fmt.Errorf("discovery failed")
++}
++
+ // newTestRESTMapper constructs a mock meta.RESTMapper configured with irregular plural Kubernetes resources for unit testing.
+ func newTestRESTMapper() meta.RESTMapper {
+ 	groupVersions := []schema.GroupVersion{
+@@ -550,6 +557,61 @@ func TestDryRun_InDesignNamespaces_DefaultAlsoNotFound(t *testing.T) {
  	}
  }
  
@@ -239,6 +255,7 @@ index c4f48b43a45d..9a1693d6d907 100644
 +		{name: "the definition does not serve the version", version: "v3", opts: DryRunOptions{RESTMapper: newTestRESTMapper(), DeclaredKinds: declared}, wantRequests: 1},
 +		{name: "the cluster serves the kind already and refuses the resource", version: "v2", opts: DryRunOptions{RESTMapper: servesV2, DeclaredKinds: declared}, wantRequests: 1},
 +		{name: "it is not known what the cluster serves", version: "v2", opts: DryRunOptions{DeclaredKinds: declared}, wantRequests: 1},
++		{name: "discovery fails", version: "v2", opts: DryRunOptions{RESTMapper: brokenRESTMapper{newTestRESTMapper()}, DeclaredKinds: declared}, wantRequests: 1},
 +		{name: "undeploy", version: "v2", isDelete: true, opts: DryRunOptions{RESTMapper: newTestRESTMapper(), DeclaredKinds: declared}, wantRequests: 1},
 +	} {
 +		t.Run(tt.name, func(t *testing.T) {
