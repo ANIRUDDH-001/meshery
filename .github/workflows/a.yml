@@ -1,24 +1,29 @@
-name: catalog designs against kubectl
+name: annotations in catalog designs
 on:
   push:
-    branches: [exp-catalog-one]
+    branches: [exp-annotations]
 permissions:
   contents: read
 jobs:
-  compare:
+  live:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 50
     strategy:
       fail-fast: false
-      matrix: {s: [15, 90]}
+      matrix: {v: [master, early, skip]}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: {repository: meshery/meshery, path: src, fetch-depth: 1, filter: "blob:none", sparse-checkout: "docs/data/catalog"}
+        with: {repository: meshery/meshery, ref: e14f3a509c2561d420680c5f32e27403e0ac9ffc, path: src, fetch-depth: 1, filter: "blob:none", sparse-checkout: "server\nmesheryctl\ndocs/content/en/concepts\ndocs/data/catalog"}
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          python3 variant.py ${{ matrix.v }}
+          git -C src diff
+          mkdir -p out res gc gm
+          docker run --rm -v "$PWD/src:/src" -v "$PWD/out:/out" -w /src/server/cmd -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false golang:1.26.4 go build -ldflags="-w -s -X main.version=v1.0.88 -X main.releasechannel=edge" -tags draft -o /out/meshery .
       - run: |
           pip install -q pyyaml
-          mkdir -p res
-          timeout 20m python3 one.py res 34cc15a9,35ecff6c 8g ${{ matrix.s }}
+          timeout 30m python3 ann.py res x 10g
       - if: always()
         uses: actions/upload-artifact@v4
-        with: {name: "res-${{ matrix.s }}", path: "res/*"}
+        with: {name: "res-${{ matrix.v }}", path: "res/*"}
