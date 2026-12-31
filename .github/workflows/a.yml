@@ -1,0 +1,24 @@
+name: catalog designs against kubectl
+on:
+  push:
+    branches: [exp-catalog-vs-kubectl]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {s: [0, 1, 2, 3]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: meshery/meshery, path: src, fetch-depth: 1, filter: "blob:none", sparse-checkout: "docs/data/catalog"}
+      - run: |
+          pip install -q pyyaml
+          mkdir -p res
+          timeout 50m python3 cat.py res ${{ matrix.s }} 4
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "res-${{ matrix.s }}", path: "res/*"}
