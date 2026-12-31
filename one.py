@@ -69,7 +69,14 @@ def one(f):
     for ns in spaces - {None, ""}:
         k("create", "namespace", str(ns))
     exp = [(m, k("create", "--dry-run=server", "--validate=ignore", "-o", "json", "-f", "-", inp=json.dumps(m))) for m in want]
-    res, why = send(CID, json.dumps(d), False, tag)
+    import threading
+    if tag == "35ecff6c":
+        def quit():
+            sh(["docker", "kill", "-s", "QUIT", N + "-srv"]); time.sleep(8)
+            lg = sh(["docker", "logs", N + "-srv"]); open(f"{OUT}/stack.log", "w").write((lg[1] + lg[2])[-3000000:])
+        threading.Timer(int(sys.argv[4]), quit).start()
+    t0 = time.time()
+    res, why = send(CID, json.dumps(d), False, tag); say("TIME", tag, round(time.time() - t0, 1))
     for m, r in exp:
         kind, name, ns = m["kind"], str(m["metadata"]["name"]), str(m["metadata"].get("namespace") or "default")
         if kind == "Namespace":

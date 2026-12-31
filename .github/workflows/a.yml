@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: {s: ["2g", "8g"]}
+      matrix: {s: [15, 90]}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -18,7 +18,7 @@ jobs:
       - run: |
           pip install -q pyyaml
           mkdir -p res
-          timeout 20m python3 one.py res 34cc15a9,35ecff6c,381b381a ${{ matrix.s }}
+          timeout 20m python3 one.py res 34cc15a9,35ecff6c 8g ${{ matrix.s }}
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "res-${{ matrix.s }}", path: "res/*"}
