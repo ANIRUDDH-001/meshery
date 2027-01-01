@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.26.4
+ARG GO_VERSION=1.27.5
 # Keep in sync with the hugo-extended version pinned in docs/package.json.
 ARG HUGO_VERSION=0.158.0
 ARG HTMLTEST_VERSION=0.17.0

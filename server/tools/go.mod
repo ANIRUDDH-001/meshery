@@ -1,6 +1,6 @@
 module github.com/meshery/meshery/server/tools
 
-go 1.26.4
+go 1.27.5
 
 // kin-openapi must stay on the same version as the root go.mod, so the parity
 // phase compares the kin-openapi the server actually runs. TestKinOpenAPIVersionMatchesServer
