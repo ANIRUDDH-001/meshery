@@ -1,0 +1,43 @@
+name: exp Go 1.27.5 part 2
+on:
+  push:
+    branches: [exp-go-1.27.5-b]
+permissions:
+  contents: read
+jobs:
+  windows:
+    name: windows ${{ matrix.base }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [branch, master]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - if: matrix.base == 'master'
+        run: sed -i 's/^go 1.27.5/go 1.26.4/' go.mod
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - name: The tests the project's CI runs on Windows
+        run: |
+          go version
+          go test -short ./mesheryctl/internal/cli/root/model -run '^(TestArchiveDarwinCommands|TestArchiveReplacement|TestExport|TestModelBuildSaveArchive|TestSaveModelArchive)' -count=1
+          go test -short ./mesheryctl/internal/cli/pkg/outputfile -count=1
+          go test ./mesheryctl/pkg/utils -run '^(TestWriteTokenFile|TestTokenFileOwner)' -count=1
+      - name: The whole model package, for comparison
+        run: |
+          go test -short ./mesheryctl/internal/cli/root/model -count=1 > out.txt 2>&1 || true
+          echo "RESULT ${{ matrix.base }} failing: $(grep -E '^--- FAIL' out.txt | awk '{print $3}' | sort | tr '\n' ' ')"
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: |
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/v2.15.0/install.sh | sh -s -- -b "$RUNNER_TEMP/bin" v2.15.0
+          cfg="$PWD/.github/.golangci.yml"
+          cd server && "$RUNNER_TEMP/bin/golangci-lint" run --config="$cfg" --timeout=15m
