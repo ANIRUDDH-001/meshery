@@ -1,0 +1,84 @@
+name: exp review of two deploy PRs
+on:
+  push:
+    branches: [exp-review-25192-27076]
+permissions:
+  contents: read
+jobs:
+  secrets-in-stdout:
+    name: 25192 merged into master, ${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [as is, with the print put back]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - name: The PR's tests pass
+        if: matrix.what == 'as is'
+        run: go test -short -race -count=1 ./server/models/pattern/... ./server/handlers/
+      - name: The PR's test notices the print
+        if: matrix.what != 'as is'
+        run: |
+          sed -i 's|^\t\tutils.FlattenMap("", utils.ToMapStringInterface(lookup), flattenedComponent)$|&\n\t\tfmt.Printf("%+#v\\n", flattenedComponent)|' server/models/pattern/stages/filler.go
+          git diff --stat
+          if go test -short -count=1 -run TestFillerDoesNotWriteTheDesignToStdout ./server/models/pattern/stages/ > out.txt 2>&1; then cat out.txt; echo "::error::not noticed"; exit 1; fi
+          cat out.txt
+          grep -q 'wrote a configuration value to stdout' out.txt
+  downloads:
+    name: 27076 downloads, ${{ matrix.ref }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [refs/heads/master, refs/pull/27076/head]
+    steps:
+      - uses: actions/checkout@v6
+        with: { repository: meshery/meshery, ref: '${{ matrix.ref }}' }
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - name: Three places a design can come from
+        env:
+          HTTP_PROXY: http://127.0.0.1:18080
+        run: |
+          cat > mesheryctl/internal/cli/root/design/zz_review_test.go <<'G'
+          package design
+
+          import (
+          	"net"
+          	"net/http"
+          	"net/http/httptest"
+          	"sync/atomic"
+          	"testing"
+          )
+
+          func TestReviewDownloads(t *testing.T) {
+          	var viaProxy atomic.Int32
+          	l, err := net.Listen("tcp", "127.0.0.1:18080")
+          	if err != nil {
+          		t.Fatal(err)
+          	}
+          	go http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+          		viaProxy.Add(1)
+          		_, _ = w.Write([]byte("name: through the proxy"))
+          	}))
+          	internal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+          		_, _ = w.Write([]byte("name: internal server"))
+          	}))
+          	defer internal.Close()
+          	for _, c := range [][2]string{
+          		{"public host behind HTTP_PROXY", "http://example.com/design.yaml"},
+          		{"loopback address", internal.URL + "/design.yaml"},
+          		{"private address, nobody listens", "http://10.255.255.1:1/design.yaml"},
+          	} {
+          		viaProxy.Store(0)
+          		b, err := fetchDesignFile(c[1])
+          		t.Logf("RESULT %s: content=%q proxy requests=%d err=%v", c[0], b, viaProxy.Load(), err)
+          	}
+          }
+          G
+          go test -count=1 -v -run TestReviewDownloads ./mesheryctl/internal/cli/root/design/
