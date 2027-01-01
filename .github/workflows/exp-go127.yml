@@ -1,0 +1,94 @@
+name: exp Go 1.27.5
+on:
+  push:
+    branches: [exp-go-1.27.5]
+permissions:
+  contents: read
+jobs:
+  tidy:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [., docs, install/docker-extension, server/policies/wasm, server/tools]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27.5' }
+      - run: go mod tidy -diff
+        working-directory: ${{ matrix.dir }}
+  tests:
+    name: ${{ matrix.pkg }} on ${{ matrix.base }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: [server, mesheryctl]
+        base: [branch, master]
+    steps:
+      - uses: actions/checkout@v6
+      - if: matrix.base == 'master'
+        run: sed -i 's/^go 1.27.5$/go 1.26.4/' go.mod
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: go version && go build ./${{ matrix.pkg }}/... && go vet ./${{ matrix.pkg }}/...
+      - name: Tests
+        run: |
+          set -o pipefail
+          go test --short -race ./${{ matrix.pkg }}/... 2>&1 | tee out.txt | grep -E '^(--- FAIL|FAIL|panic)' || true
+          echo "RESULT ${{ matrix.pkg }} ${{ matrix.base }} ok=$(grep -c '^ok' out.txt) failed=$(grep -c '^--- FAIL' out.txt)"
+  tools:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27.5' }
+      - run: go test --short -race -count=1 ./...
+        working-directory: server/tools
+      - run: go run ./server/internal/lint/orderby/cmd/orderbylint ./...
+      - run: make
+        working-directory: mesheryctl
+  lint:
+    name: lint ${{ matrix.dir }} ${{ matrix.v }} ${{ matrix.base }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { dir: server, v: v2.12.2, base: branch }
+          - { dir: server, v: v2.15.0, base: branch }
+          - { dir: mesheryctl, v: v2.15.0, base: branch }
+          - { dir: server/tools, v: v2.15.0, base: branch }
+          - { dir: server, v: v2.12.2, base: master }
+          - { dir: mesheryctl, v: v2.12.2, base: master }
+    steps:
+      - uses: actions/checkout@v6
+      - if: matrix.base == 'master'
+        run: sed -i 's/^go 1.27.5$/go 1.26.4/' go.mod server/tools/go.mod
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: |
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/${{ matrix.v }}/install.sh | sh -s -- -b "$RUNNER_TEMP/bin" ${{ matrix.v }}
+          cfg="$PWD/.github/.golangci.yml"; cd ${{ matrix.dir }}
+          "$RUNNER_TEMP/bin/golangci-lint" run --config="$cfg" --timeout=15m > "$RUNNER_TEMP/lint.txt" 2>&1 || true
+          tail -25 "$RUNNER_TEMP/lint.txt"
+  windows-mac:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: go test -short ./mesheryctl/internal/cli/pkg/outputfile ./mesheryctl/internal/cli/root/model ./mesheryctl/pkg/utils -count=1
+  images:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker build -q --target builder -f install/docker-extension/Dockerfile install/docker-extension
+      - run: docker build -q --target meshery-server -f install/docker/Dockerfile .
+      - run: docker build -q --target meshery-wasm -f install/docker/Dockerfile .
+      - run: docker build -q --target meshery-server -f install/docker/testing/Dockerfile .
