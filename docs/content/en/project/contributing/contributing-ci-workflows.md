@@ -85,7 +85,7 @@ go test --short -race ./mesheryctl/...
 (cd server/tools && go test --short -race ./...)
 ```
 
-**Go lint** - CI runs the same `golangci-lint` version and config (v2.12.2) in three modules:
+**Go lint** - CI runs the same `golangci-lint` version and config (v2.15.0) in three modules:
 
 ```bash
 # server
