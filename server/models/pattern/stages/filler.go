@@ -37,14 +37,15 @@ func formatScalar(val interface{}) string {
 	}
 }
 
-// Filler resolves references for deployment.
-func Filler(skipPrintLogs bool) ChainStageFunction {
-	return FillerFor(nil, skipPrintLogs)
+// Filler resolves references for deployment. The flattened design is never
+// written out: it carries every configuration value, Secret data included.
+func Filler() ChainStageFunction {
+	return FillerFor(nil)
 }
 
 // Undeploy may need an ignored component's values and dependencies.
 // Only active components are validated and sent to the cluster.
-func FillerFor(prov ServiceInfoProvider, skipPrintLogs bool) ChainStageFunction {
+func FillerFor(prov ServiceInfoProvider) ChainStageFunction {
 	return func(data *Data, err error, next ChainStageNextFunction) {
 		if err != nil {
 			next(data, err)
@@ -54,10 +55,6 @@ func FillerFor(prov ServiceInfoProvider, skipPrintLogs bool) ChainStageFunction 
 		lookup := referenceable(data, isDelete)
 		flattenedComponent := map[string]interface{}{}
 		utils.FlattenMap("", utils.ToMapStringInterface(lookup), flattenedComponent)
-		// Never print the contents of ignored declarations.
-		if !skipPrintLogs && lookup == data.Pattern {
-			fmt.Printf("%+#v\n", flattenedComponent)
-		}
 		// Only dependsOn can keep us from removing an ignored component's
 		// prerequisites. Leave its other references alone.
 		if isDelete && len(data.Pattern.Components) > 0 {
