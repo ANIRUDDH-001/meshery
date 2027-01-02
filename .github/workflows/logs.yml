@@ -1,0 +1,41 @@
+name: system logs before and after
+on:
+  push:
+    branches: [exp-system-logs]
+permissions:
+  contents: read
+jobs:
+  kind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: exp}
+      - uses: actions/checkout@v4
+        with: {repository: meshery/meshery, ref: cbe2e78db851b11de6c577b6a7720a81ba5d78f0, path: src}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: src/go.mod, cache: false}
+      - name: cluster
+        run: |
+          kind create cluster --wait 90s
+          kubectl apply -f exp/pods.yaml
+          kubectl -n meshery rollout status deploy/meshery-server --timeout 90s
+          kubectl -n meshery wait pod/meshery-broker-0 --for=condition=Ready --timeout 90s
+      - name: build both, and run the tests with the change
+        run: |
+          cd src/mesheryctl && go build -o /tmp/before ./cmd/mesheryctl
+          git -C .. apply ../exp/fix.patch
+          go build -o /tmp/after ./cmd/mesheryctl
+          go test --short -race -count=1 -run 'Log' ./internal/cli/root/system/
+      - name: before and after
+        run: |
+          /tmp/after system context create k8s --platform kubernetes --set --yes || true
+          kubectl -n meshery get pods
+          for b in before after; do for f in "" "--follow"; do
+            echo "=== $b: mesheryctl system logs $f"
+            code=0; timeout -s INT 15 /tmp/$b system logs $f > out.txt 2>&1 < /dev/null || code=$?
+            cat out.txt; echo "exit $code"
+            if [ -z "$f" ]; then cp out.txt $b.txt; echo $code > $b.code; fi
+          done; done
+          ! grep -q "server: listening" before.txt
+          grep -q "broker: ready" after.txt; grep -q "server: listening" after.txt; grep -q "waiting to start" after.txt; test "$(cat after.code)" = 1

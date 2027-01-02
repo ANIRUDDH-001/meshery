@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: meshery}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: meshery-broker-0, namespace: meshery}
+spec:
+  containers:
+  - {name: nats, image: "busybox:1.36", command: [sh, -c, "echo 'broker: ready'; sleep 86400"]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: meshery-istio, namespace: meshery}
+spec:
+  selector: {matchLabels: {app: meshery-istio}}
+  template:
+    metadata: {labels: {app: meshery-istio}}
+    spec:
+      containers:
+      - {name: meshery-istio, image: "example.invalid/meshery-istio:none"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: meshery-server, namespace: meshery}
+spec:
+  selector: {matchLabels: {app: meshery-server}}
+  template:
+    metadata: {labels: {app: meshery-server}}
+    spec:
+      containers:
+      - {name: meshery, image: "busybox:1.36", command: [sh, -c, "echo 'server: listening on :8080'; sleep 86400"]}
