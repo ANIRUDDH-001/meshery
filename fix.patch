@@ -188,10 +188,10 @@ index 85a68fc122c7..54350b7e4635 100644
  		return nil
  	},
 diff --git a/mesheryctl/internal/cli/root/system/logs_test.go b/mesheryctl/internal/cli/root/system/logs_test.go
-index b320d9843b1d..327bca475d8c 100644
+index b320d9843b1d..ec43ea1f92e5 100644
 --- a/mesheryctl/internal/cli/root/system/logs_test.go
 +++ b/mesheryctl/internal/cli/root/system/logs_test.go
-@@ -15,8 +15,10 @@
+@@ -15,18 +15,25 @@
  package system
  
  import (
@@ -202,7 +202,10 @@ index b320d9843b1d..327bca475d8c 100644
  	"io"
  	"net/http"
  	"net/http/httptest"
-@@ -26,7 +28,11 @@ import (
+ 	"strings"
++	"sync"
+ 	"sync/atomic"
+ 	"testing"
  	"time"
  
  	"github.com/meshery/meshery/mesheryctl/pkg/utils"
@@ -214,7 +217,7 @@ index b320d9843b1d..327bca475d8c 100644
  	"k8s.io/client-go/kubernetes"
  	"k8s.io/client-go/rest"
  )
-@@ -76,11 +82,17 @@ func TestFormatLogSource(t *testing.T) {
+@@ -76,11 +83,17 @@ func TestFormatLogSource(t *testing.T) {
  }
  
  // newLogsTestClient returns a clientset whose requests are served by handler.
@@ -234,15 +237,33 @@ index b320d9843b1d..327bca475d8c 100644
  	if err != nil {
  		t.Fatalf("failed to create clientset: %v", err)
  	}
-@@ -224,6 +236,182 @@ func TestStreamPodLogsCancelPropagates(t *testing.T) {
+@@ -224,6 +237,200 @@ func TestStreamPodLogsCancelPropagates(t *testing.T) {
  	}
  }
  
 +// The --tail and --since limits reach the server for every container.
++// logBuffer is a buffer that the logger's two outputs can write to at the same time.
++type logBuffer struct {
++	mu  sync.Mutex
++	buf bytes.Buffer
++}
++
++func (b *logBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Write(p)
++}
++
++func (b *logBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.String()
++}
++
 +// captureLogs sends everything that the command logs, errors included, to the returned buffer.
-+func captureLogs(t *testing.T) *bytes.Buffer {
++func captureLogs(t *testing.T) *logBuffer {
 +	t.Helper()
-+	buf := &bytes.Buffer{}
++	buf := &logBuffer{}
 +	log, err := logger.New("mesheryctl", logger.Options{Format: logger.TerminalLogFormat, LogLevel: int(logrus.InfoLevel), Output: buf})
 +	if err != nil {
 +		t.Fatal(err)
@@ -417,7 +438,7 @@ index b320d9843b1d..327bca475d8c 100644
  // notifyingReader calls onData once, after the first read that returns data.
  type notifyingReader struct {
  	r      io.Reader
-@@ -239,3 +427,29 @@ func (n *notifyingReader) Read(p []byte) (int, error) {
+@@ -239,3 +446,29 @@ func (n *notifyingReader) Read(p []byte) (int, error) {
  	}
  	return num, err
  }
